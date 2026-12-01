@@ -361,7 +361,10 @@ const DELIVERY_LABEL = '配送編號';
 const ROW_PITCH_DEFAULT = 275.47, ROW_UP_RATIO = 0.7254, ROW_DOWN_RATIO = 0.1503;
 const COL_PITCH_DEFAULT = 287.49, COL_LEFT_RATIO = 0.0720, COL_RIGHT_RATIO = 0.7674;
 
-// ---- 全家 (image-based, 2 labels per page) ----
+// ---- 全家 (image-based) ----
+// 每張全家標籤都是一張直式長方形圖。一頁可能兩張（上排）或四張（2×2），
+// 一律讀 PDF 裡每張圖實際擺放的位置；讀不到圖時才退回下面這兩格舊位置。
+const FAMILY_LABEL_MIN_PT = 100;
 const FAMILY_BOXES = [
   { left: 0.0580, top: 0.0567, width: 0.4418, height: 0.4369 },
   { left: 0.4998, top: 0.0567, width: 0.4418, height: 0.4369 },
@@ -540,6 +543,24 @@ function findKey(row, candidates){
   return null;
 }
 
+// 從 Excel「送貨方式」判斷這筆訂單走哪家物流；認不出來就不列入數量核對
+function courierFromShipMethod(v){
+  const t = String(v == null ? '' : v);
+  if (t.includes('全家')) return 'family';
+  if (/7-?11|7-?ELEVEN|統一超商/i.test(t)) return 'seven11';
+  if (t.includes('新竹')) return 'hsinchu';
+  return null;
+}
+
+// 數量核對：上傳了哪幾家物流的 PDF，Excel 裡同一家的訂單就應該都有一張標籤。
+// 沒被任何一張標籤認到的訂單列出來，避免標籤漏讀卻沒人發現
+function findMissingOrders(){
+  if (!orderIndex) return [];
+  const couriers = new Set(pdfFiles.map(f => f.courier));
+  const assigned = new Set(resultRows.map(r => r.orderNo).filter(Boolean));
+  return orderIndex.orderList.filter(o => o.courier && couriers.has(o.courier) && !assigned.has(o.orderNo));
+}
+
 async function buildOrderIndex(files){
   const shipMap = new Map();   // 送貨編號 -> 訂單號碼
   const phoneMap = new Map();  // 電話 -> [訂單號碼...]
@@ -556,6 +577,7 @@ async function buildOrderIndex(files){
     const kShip  = findKey(sample, ['送貨編號']);
     const kPhone = findKey(sample, ['收件人電話號碼','收件人電話','電話號碼']);
     const kName  = findKey(sample, ['收件人']);
+    const kShipMethod = findKey(sample, ['送貨方式','配送方式','物流方式']);
     if (!kOrder) continue;
 
     for (const row of rows) {
@@ -571,8 +593,9 @@ async function buildOrderIndex(files){
         if (!phoneMap.get(phone).includes(orderNo)) phoneMap.get(phone).push(orderNo);
       }
       if (!byOrderNo.has(orderNo)) {
-        byOrderNo.set(orderNo, { recipient, phone });
-        orderList.push({ orderNo, recipient, phone });
+        const courier = kShipMethod ? courierFromShipMethod(row[kShipMethod]) : null;
+        byOrderNo.set(orderNo, { recipient, phone, courier });
+        orderList.push({ orderNo, recipient, phone, courier });
       }
     }
   }
@@ -763,31 +786,66 @@ async function ocrDigits(canvas, whitelist){
 }
 
 /* =========================================================================
-   全家 pipeline (image-based, 2 labels/page)
+   全家 pipeline (image-based)
+   一頁兩張、一頁四張都讀：每張標籤的位置從 PDF 裡的圖片實際位置取得
    ========================================================================= */
-async function processFamily(pdfjsDoc, fileIdx, onProgress){
+// 全家標籤 = 頁面上夠大的直式長方形圖片；依「由上到下、由左到右」排序
+async function findFamilyLabels(page){
+  const vp = page.getViewport({ scale: 1 });
+  const labels = (await extractImageRects(page)).filter(r => {
+    const w = r.x1 - r.x0, h = r.y1 - r.y0;
+    // 單張標籤不會超過半頁寬；整頁一張大圖不算標籤
+    return w >= FAMILY_LABEL_MIN_PT && w <= 0.6 * vp.width && h >= 1.15 * w
+      && r.x0 > -1 && r.y0 > -1 && r.x1 < vp.width + 1 && r.y1 < vp.height + 1;
+  });
+  labels.sort((a,b) => {
+    const rowTol = 0.5 * (a.y1 - a.y0);
+    if (Math.abs(a.y1 - b.y1) > rowTol) return b.y1 - a.y1;
+    return a.x0 - b.x0;
+  });
+  return labels;
+}
+
+// 每頁要處理的標籤框（PDF 座標）。找不到標籤圖時退回舊的上排兩格
+async function familyPageLabels(pdfjsDoc){
+  const pages = [];
+  for (let p = 1; p <= pdfjsDoc.numPages; p++) {
+    const page = await pdfjsDoc.getPage(p);
+    let labels = await findFamilyLabels(page);
+    if (!labels.length) {
+      const vp = page.getViewport({ scale: 1 });
+      labels = FAMILY_BOXES.map(b => ({
+        x0: b.left * vp.width, x1: (b.left + b.width) * vp.width,
+        y1: vp.height - b.top * vp.height, y0: vp.height - (b.top + b.height) * vp.height,
+      }));
+    }
+    pages.push(labels);
+  }
+  return pages;
+}
+
+async function processFamily(pdfjsDoc, fileIdx, pageLabels, onProgress){
   const rows = [];
   for (let p = 1; p <= pdfjsDoc.numPages; p++) {
     const page = await pdfjsDoc.getPage(p);
-    const pageCanvas = await renderPageCanvas(page, OCR_RENDER_DPI);
+    const vp = page.getViewport({ scale: 1 });
+    // 與舊做法一致：外擴頁面 0.2%、以 OCR_RENDER_DPI 的解析度畫出單張標籤
+    const padX = 0.002 * vp.width, padY = 0.002 * vp.height;
 
-    for (let b = 0; b < FAMILY_BOXES.length; b++) {
-      const box = FAMILY_BOXES[b];
-      const labelCanvas = cropCanvasFrac(pageCanvas, box, 0.002);
+    for (const label of pageLabels[p-1]) {
+      const padded = {
+        x0: Math.max(0, label.x0 - padX), x1: Math.min(vp.width, label.x1 + padX),
+        y0: Math.max(0, label.y0 - padY), y1: Math.min(vp.height, label.y1 + padY),
+      };
+      const widthPx = Math.round((padded.x1 - padded.x0) * OCR_RENDER_DPI / 72);
+      const labelCanvas = await renderRegionCanvas(page, padded, widthPx);
       let digitCanvas = cropCanvasFrac(labelCanvas, FAMILY_DIGIT_SUBBOX, 0);
       digitCanvas = upscaleCanvas(digitCanvas, 2);
       const digits = (await ocrDigits(digitCanvas, '0123456789')).replace(/\D/g, '');
 
-      const pw = pageCanvas.width, ph = pageCanvas.height;
-      // convert page-fraction box -> PDF point space for cropping the output PDF
-      const pageW = page.getViewport({ scale: 1 }).width;
-      const pageH = page.getViewport({ scale: 1 }).height;
-      const x0 = box.left * pageW, x1 = (box.left + box.width) * pageW;
-      const y1 = pageH - box.top * pageH, y0 = pageH - (box.top + box.height) * pageH;
-
       rows.push({
         courier: 'family', fileIdx, pageIndex: p-1,
-        cropBox: { x0, y0, x1, y1 },
+        cropBox: { x0: label.x0, y0: label.y0, x1: label.x1, y1: label.y1 },
         rawShipNo: digits,
         trackNo: digits,
         orderNo: null,
@@ -1069,7 +1127,11 @@ btnParse.addEventListener('click', async () => {
     let allRows = [];
     let ocrTotal = 0, ocrDone = 0;
     for (const f of pdfFiles) {
-      if (f.courier === 'family') ocrTotal += f.pdfjsDoc.numPages * FAMILY_BOXES.length;
+      if (f.courier === 'family') {
+        f.familyLabels = await familyPageLabels(f.pdfjsDoc);
+        if (version !== inputVersion) return;
+        ocrTotal += f.familyLabels.reduce((sum, labels) => sum + labels.length, 0);
+      }
       if (f.courier === 'hsinchu') {
         f.hsinchuLabels = await hsinchuPageLabels(f.pdfjsDoc);
         if (version !== inputVersion) return;
@@ -1091,7 +1153,7 @@ btnParse.addEventListener('click', async () => {
         if (version !== inputVersion) return;
         allRows = allRows.concat(rows);
       } else if (f.courier === 'family') {
-        const rows = await processFamily(f.pdfjsDoc, fi, bumpOcr);
+        const rows = await processFamily(f.pdfjsDoc, fi, f.familyLabels, bumpOcr);
         if (version !== inputVersion) return;
         allRows = allRows.concat(rows);
       } else if (f.courier === 'hsinchu') {
@@ -1152,9 +1214,12 @@ function renderResults(){
     <div><b>${resultRows.length - badCount}</b>筆正常</div>
     <div><b style="color:${badCount ? '#7A5C00' : '#00A452'}">${badCount}</b>筆需人工確認</div>
   `;
-  warnArea.innerHTML = badCount
+  const missing = findMissingOrders();
+  warnArea.innerHTML = (badCount
     ? `<div class="warn-box">有 ${badCount} 筆資料需要人工確認（找不到對應訂單、比對到多筆、或訂單號碼重複）。請在下表選擇正確的訂單，或直接修改物流單號後再下載。</div>`
-    : '';
+    : '') + (missing.length
+    ? `<div class="warn-box">訂單檔裡有 ${missing.length} 筆${[...new Set(missing.map(o => COURIER_LABELS[o.courier]))].join('、')}訂單沒有對應到任何一張託運單，請確認標籤 PDF 是否完整：<br>${missing.map(o => escapeHtml(o.orderNo + (o.recipient ? '（' + o.recipient + '）' : ''))).join('<br>')}</div>`
+    : '');
 
   orderDatalist.innerHTML = (orderIndex ? orderIndex.orderList : []).map(o =>
     `<option value="${escapeHtml(o.orderNo)}">${escapeHtml(o.recipient)}</option>`
