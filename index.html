@@ -853,7 +853,8 @@ async function familyPageLabels(pdfjsDoc){
   for (let p = 1; p <= pdfjsDoc.numPages; p++) {
     const page = await pdfjsDoc.getPage(p);
     let labels = await findFamilyLabels(page);
-    if (!labels.length) {
+    // 空白頁（沒有任何圖）不硬套舊格子，免得變出假的未比對
+    if (!labels.length && (await extractImageRects(page)).length) {
       const vp = page.getViewport({ scale: 1 });
       labels = FAMILY_BOXES.map(b => ({
         x0: b.left * vp.width, x1: (b.left + b.width) * vp.width,
@@ -1011,21 +1012,24 @@ async function processHsinchu(pdfjsDoc, fileIdx, pageLabels, onProgress){
 /* =========================================================================
    Format detection
    ========================================================================= */
+// 逐頁找到第一張能判斷的頁面為準（第一頁可能是空白頁或封面，不能只看第一頁）
 async function detectCourier(pdfjsDoc){
-  const page = await pdfjsDoc.getPage(1);
-  const content = await page.getTextContent();
-  const hasText = content.items.some(it => it.str && it.str.trim().length > 1);
-  if (hasText) {
+  let sawA4Image = false;
+  for (let p = 1; p <= pdfjsDoc.numPages; p++) {
+    const page = await pdfjsDoc.getPage(p);
+    const content = await page.getTextContent();
     if (extractField(content.items, ORDER_LABEL).length) return 'seven11';
-  }
-  const vp = page.getViewport({ scale: 1 });
-  if (!hasText) {
+    const hasText = content.items.some(it => it.str && it.str.trim().length > 1);
+    if (hasText) continue;
+    const vp = page.getViewport({ scale: 1 });
     if (vp.width > 900 && vp.height > 900) return 'hsinchu';
     // 新竹 A4 並排版：頁面上是一張張正方形標籤圖（全家的標籤圖是直式長方形）
     if ((await findHsinchuLabels(page)).length) return 'hsinchu';
-    if (Math.abs(vp.width - 595) < 40 && Math.abs(vp.height - 842) < 60) return 'family';
+    if ((await findFamilyLabels(page)).length) return 'family';
+    if (Math.abs(vp.width - 595) < 40 && Math.abs(vp.height - 842) < 60 && (await extractImageRects(page)).length) sawA4Image = true;
   }
-  return 'unknown';
+  // 舊行為：A4、沒有文字、有圖但認不出標籤形狀 → 當全家，用舊的兩格位置讀
+  return sawA4Image ? 'family' : 'unknown';
 }
 
 /* =========================================================================
