@@ -552,13 +552,42 @@ function courierFromShipMethod(v){
   return null;
 }
 
-// 數量核對：上傳了哪幾家物流的 PDF，Excel 裡同一家的訂單就應該都有一張標籤。
-// 沒被任何一張標籤認到的訂單列出來，避免標籤漏讀卻沒人發現
+// 訂單號碼比對時忽略開頭的 #（7-11 標籤印的是純數字，Excel 有的帶 #）
+function orderKey(v){ return normOrderNo(v).replace(/^#/, ''); }
+
+// 數量核對：Excel 裡的訂單都應該有一張標籤。沒被任何一張標籤認到的列出來，避免標籤漏讀卻沒人發現。
+// 只略過「明確是別家物流、而且這次沒上傳那家 PDF」的訂單；送貨方式認不出來的一律要核對
 function findMissingOrders(){
   if (!orderIndex) return [];
   const couriers = new Set(pdfFiles.map(f => f.courier));
-  const assigned = new Set(resultRows.map(r => r.orderNo).filter(Boolean));
-  return orderIndex.orderList.filter(o => o.courier && couriers.has(o.courier) && !assigned.has(o.orderNo));
+  const assigned = new Set(resultRows.map(r => orderKey(r.orderNo)).filter(Boolean));
+  return orderIndex.orderList.filter(o => (!o.courier || couriers.has(o.courier)) && !assigned.has(orderKey(o.orderNo)));
+}
+function orderInExcel(orderNo){
+  if (!orderIndex || !orderNo) return false;
+  const k = orderKey(orderNo);
+  return orderIndex.orderList.some(o => orderKey(o.orderNo) === k);
+}
+
+// 漏單時通知維護者（伊比薩 Discord #alerts）。
+// 只送物流別、筆數、訂單號碼；收件人姓名、電話、地址一律不送出這台電腦。
+// 這個網址公開在原始碼裡，被濫用就在 Discord 刪掉這個 webhook 換新的。
+const MISSING_ALERT_WEBHOOK = 'https://discord.com/api/webhooks/1577190286625476638/pVqDoFpb0Q77uKYW1CgxnQ90E_qn7bwPBZfWZCMvesVgtsQJGpa9L7mhGsZmZEXJXbr_';
+const sentMissingAlerts = new Set();
+function notifyMissingOrders(missing, labelCount){
+  if (!missing.length || !MISSING_ALERT_WEBHOOK) return;
+  const key = missing.map(o => o.orderNo).sort().join(',');
+  if (sentMissingAlerts.has(key)) return; // 同一批重跑不重複通知
+  sentMissingAlerts.add(key);
+  const couriers = [...new Set(missing.map(o => o.courier ? COURIER_LABELS[o.courier] : '其他'))].join('、');
+  const lines = missing.slice(0, 30).map(o => o.orderNo);
+  if (missing.length > 30) lines.push(`…另有 ${missing.length - 30} 筆`);
+  const content = `貨達拆單小幫手：${couriers} ${missing.length} 筆訂單沒對到標籤（本次讀到 ${labelCount} 張標籤）\n` + lines.join('\n');
+  fetch(MISSING_ALERT_WEBHOOK, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
+  }).catch(err => console.warn('漏單通知送出失敗', err));
 }
 
 async function buildOrderIndex(files){
@@ -605,16 +634,28 @@ async function buildOrderIndex(files){
 /* =========================================================================
    7-11 pipeline (text-based; unchanged from previous version)
    ========================================================================= */
+// 先把同一行的文字片段依 x 排好拼成一串再找欄位名稱。
+// 有些 PDF 產生器會把中文一字一字拆開存，直接比對單一片段會一張都找不到
 function extractField(items, labelText){
   const results = [];
+  const lines = [];
   for (const it of items) {
-    if (it.str.includes(labelText)) {
-      const y0 = it.transform[5], x0 = it.transform[4];
-      const sameLine = items.filter(o => Math.abs(o.transform[5]-y0) < 1 && o.transform[4] > x0)
-        .sort((a,b)=>a.transform[4]-b.transform[4]);
-      const text = sameLine.map(o=>o.str).join('');
-      const m = text.match(/[0-9]{5,}/);
-      if (m) results.push({ x: x0, y: y0, value: m[0] });
+    if (!it.str) continue;
+    const y = it.transform[5];
+    let line = lines.find(l => Math.abs(l.y - y) < 1);
+    if (!line) { line = { y, items: [] }; lines.push(line); }
+    line.items.push(it);
+  }
+  for (const line of lines) {
+    line.items.sort((a,b)=>a.transform[4]-b.transform[4]);
+    let text = '';
+    const xs = []; // 每個字元所屬片段的起點 x
+    for (const it of line.items) { for (const ch of it.str) { text += ch; xs.push(it.transform[4]); } }
+    let from = 0, idx;
+    while ((idx = text.indexOf(labelText, from)) !== -1) {
+      const m = text.slice(idx + labelText.length).match(/[0-9]{5,}/);
+      if (m) results.push({ x: xs[idx], y: line.y, value: m[0] });
+      from = idx + labelText.length;
     }
   }
   return results;
@@ -975,8 +1016,7 @@ async function detectCourier(pdfjsDoc){
   const content = await page.getTextContent();
   const hasText = content.items.some(it => it.str && it.str.trim().length > 1);
   if (hasText) {
-    const joined = content.items.map(i=>i.str).join('');
-    if (joined.includes('廠商訂單編號')) return 'seven11';
+    if (extractField(content.items, ORDER_LABEL).length) return 'seven11';
   }
   const vp = page.getViewport({ scale: 1 });
   if (!hasText) {
@@ -1177,6 +1217,7 @@ btnParse.addEventListener('click', async () => {
       if (row.matchStatus === 'notfound') row.warn = '找不到對應訂單，請手動選擇';
       else if (row.matchStatus === 'ambiguous') row.warn = `同一支電話有 ${row.candidates.length} 筆訂單，請選擇正確的`;
       else if (row.matchStatus === 'fuzzy') row.warn = '電話號碼可能有一碼認錯，請確認訂單是否正確';
+      else if (row.matchStatus === 'direct' && !orderInExcel(row.orderNo)) row.warn = '訂單檔裡沒有這筆訂單，請確認上傳的訂單檔是否正確';
       if (row.orderNo) seen[row.orderNo] = (seen[row.orderNo]||0)+1;
     }
     for (const row of allRows) {
@@ -1189,6 +1230,7 @@ btnParse.addEventListener('click', async () => {
     resultRows = allRows;
     setProgress(100, '完成');
     renderResults();
+    notifyMissingOrders(findMissingOrders(), allRows.length);
     resultStep.scrollIntoView({ behavior:'smooth', block:'start' });
     hideProgress();
 
@@ -1218,7 +1260,7 @@ function renderResults(){
   warnArea.innerHTML = (badCount
     ? `<div class="warn-box">有 ${badCount} 筆資料需要人工確認（找不到對應訂單、比對到多筆、或訂單號碼重複）。請在下表選擇正確的訂單，或直接修改物流單號後再下載。</div>`
     : '') + (missing.length
-    ? `<div class="warn-box">訂單檔裡有 ${missing.length} 筆${[...new Set(missing.map(o => COURIER_LABELS[o.courier]))].join('、')}訂單沒有對應到任何一張託運單，請確認標籤 PDF 是否完整：<br>${missing.map(o => escapeHtml(o.orderNo + (o.recipient ? '（' + o.recipient + '）' : ''))).join('<br>')}</div>`
+    ? `<div class="warn-box">訂單檔裡有 ${missing.length} 筆 ${[...new Set(missing.map(o => o.courier ? COURIER_LABELS[o.courier] : '其他'))].join('、')} 訂單沒有對應到任何一張託運單，請確認標籤 PDF 是否完整：<br>${missing.map(o => escapeHtml(o.orderNo + (o.recipient ? '（' + o.recipient + '）' : ''))).join('<br>')}</div>`
     : '');
 
   orderDatalist.innerHTML = (orderIndex ? orderIndex.orderList : []).map(o =>
