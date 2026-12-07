@@ -574,6 +574,32 @@ function orderInExcel(orderNo){
 // 這個網址公開在原始碼裡，被濫用就在 Discord 刪掉這個 webhook 換新的。
 const MISSING_ALERT_WEBHOOK = 'https://discord.com/api/webhooks/1577190286625476638/pVqDoFpb0Q77uKYW1CgxnQ90E_qn7bwPBZfWZCMvesVgtsQJGpa9L7mhGsZmZEXJXbr_';
 const sentMissingAlerts = new Set();
+// 診斷資訊：讓維護者只看通知就能分辨「標籤 PDF 裡真的沒有」「訂單檔的送貨編號是空的」還是「標籤有但數字認錯」。
+// 只含張數、送貨編號、標籤上認到的數字（都是物流編號），不含收件人資料。
+function missingDiagnostics(missing){
+  const out = [];
+  try {
+    const byCourier = {};
+    for (const r of resultRows) {
+      const c = COURIER_LABELS[r.courier] || r.courier;
+      byCourier[c] = byCourier[c] || { total: 0, bad: [] };
+      byCourier[c].total++;
+      if (r.matchStatus === 'notfound') byCourier[c].bad.push(String(r.rawShipNo || r.rawPhone || r.trackNo || '').slice(0, 40) || '（沒認到數字）');
+    }
+    for (const [c, v] of Object.entries(byCourier)) {
+      const n = orderIndex.orderList.filter(o => o.courier && COURIER_LABELS[o.courier] === c).length;
+      out.push(`${c}：訂單檔 ${n} 筆、標籤 ${v.total} 張、標籤沒對到訂單 ${v.bad.length} 張`);
+      v.bad.slice(0, 5).forEach(d => out.push(`　沒對到的標籤認到：${d}`));
+    }
+    const pages = pdfFiles.map(f => {
+      const per = f.familyLabels || f.hsinchuLabels;
+      return per ? `${COURIER_LABELS[f.courier]}每頁張數 ${per.map(l => l.length).join(',').slice(0, 120)}` : null;
+    }).filter(Boolean);
+    if (pages.length) out.push(pages.join('；'));
+    missing.slice(0, 10).forEach(o => out.push(`${o.orderNo} 訂單檔送貨編號：${o.ship || '空白'}`));
+  } catch (e) { console.warn('漏單診斷資訊產生失敗', e); }
+  return out;
+}
 function notifyMissingOrders(missing, labelCount){
   if (!missing.length || !MISSING_ALERT_WEBHOOK) return;
   const key = missing.map(o => o.orderNo).sort().join(',');
@@ -582,7 +608,10 @@ function notifyMissingOrders(missing, labelCount){
   const couriers = [...new Set(missing.map(o => o.courier ? COURIER_LABELS[o.courier] : '其他'))].join('、');
   const lines = missing.slice(0, 30).map(o => o.orderNo);
   if (missing.length > 30) lines.push(`…另有 ${missing.length - 30} 筆`);
-  const content = `貨達拆單小幫手：${couriers} ${missing.length} 筆訂單沒對到標籤（本次讀到 ${labelCount} 張標籤）\n` + lines.join('\n');
+  let content = `貨達拆單小幫手：${couriers} ${missing.length} 筆訂單沒對到標籤（本次讀到 ${labelCount} 張標籤）\n` + lines.join('\n');
+  const diag = missingDiagnostics(missing);
+  if (diag.length) content += '\n— 診斷 —\n' + diag.join('\n');
+  if (content.length > 1900) content = content.slice(0, 1900) + '…';
   fetch(MISSING_ALERT_WEBHOOK, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -624,7 +653,10 @@ async function buildOrderIndex(files){
       if (!byOrderNo.has(orderNo)) {
         const courier = kShipMethod ? courierFromShipMethod(row[kShipMethod]) : null;
         byOrderNo.set(orderNo, { recipient, phone, courier });
-        orderList.push({ orderNo, recipient, phone, courier });
+        orderList.push({ orderNo, recipient, phone, courier, ship });
+      } else if (ship) {
+        const o = orderList.find(o => o.orderNo === orderNo);
+        if (o && !o.ship) o.ship = ship;
       }
     }
   }
